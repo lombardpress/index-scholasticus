@@ -7,6 +7,10 @@ import { ExtLink } from "./ExtLink";
 
 // lbp-components is a client-only library; load TextView dynamically (ssr:false)
 // so it never runs during the static export, mirroring the reader app.
+// The menu for selected words: read them in the Reading Room, edit them on GitHub, cite them, see them in the
+// codex. Comments are left out until that feature is reworked.
+const MENU_ACTIONS = ["readingRoom", "edit", "cite", "image"];
+
 const TextView = dynamic(() => import("lbp-components").then((m) => m.TextView), {
   ssr: false,
   loading: () => <p className="cmp-loading">Loading text…</p>,
@@ -102,6 +106,7 @@ export default function CompareModal({
               compareText={sourceText}
                 tresourceid={startT}
                 hideCitation={true}
+                actions={MENU_ACTIONS}
                 handleTextReceive={setQuoteText}
               />
             </div>
@@ -120,6 +125,7 @@ export default function CompareModal({
                     compareTresourceid={startT}
                     tresourceid={sourceT}
                     hideCitation={true}
+                actions={MENU_ACTIONS}
                     handleTextReceive={setSourceText}
                   />
                 ) : (
