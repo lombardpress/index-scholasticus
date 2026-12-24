@@ -1,45 +1,5 @@
-// Shapes emitted by scripts/build-citation-data.ts and consumed by the
-// server renderers + client components.
-
-export interface CiteTrieNode {
-  label: string;
-  paras: { uri: string }[];
-  children: CiteTrieNode[];
-}
-
-export interface Work {
-  title: string;
-  count: number;
-  paras: { uri: string }[];
-  children: CiteTrieNode[];
-}
-
-export interface Group {
-  author: string;
-  count: number;
-  works: Work[];
-}
-
-export interface Leaf {
-  id: string;
-  shortId: string;
-  label: string;
-  order: number;
-  citeCount: number;
-  groups: Group[];
-}
-
-export interface CitationTrieNode {
-  label: string;
-  order: number;
-  paras: Leaf[];
-  children: CitationTrieNode[];
-}
-
-export interface Book extends Omit<CitationTrieNode, "label"> {
-  id: string;
-  title: string;
-}
+// Shapes emitted by scripts/build-citation-data.ts for the pages. The files the
+// browser loads, one per book, are described in tree.ts.
 
 export interface SourceIndexEntry {
   id: string;
@@ -67,5 +27,6 @@ export interface Facets {
 }
 
 export interface SourceMeta extends SourceIndexEntry {
+  built: string; // when the citations index behind the data was built
   books: BookMeta[];
 }

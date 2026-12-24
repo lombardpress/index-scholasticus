@@ -10,6 +10,8 @@ const basePath = isProd ? "/index-scholasticus" : "";
 const nextConfig: NextConfig = {
   output: "export",
   basePath,
+  // for the data files the browser fetches itself, which Next doesn't prefix
+  env: { NEXT_PUBLIC_BASE_PATH: basePath },
   trailingSlash: true,
   images: { unoptimized: true },
   typescript: {

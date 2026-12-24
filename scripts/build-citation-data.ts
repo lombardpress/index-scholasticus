@@ -1,627 +1,276 @@
 /**
  * build-citation-data.ts
  *
- * Faithful Node/TS port of scta-scikit/examples/citation_list_to_html.py.
- * Reads the full citation_index.json (~110 MB) and emits, per top-level work, a
- * <shortId>.meta.json, a <shortId>.facets.json (per-book author/work counts for
- * the overview filter), one pre-rendered HTML fragment per book, and an
- * index.json describing every work (for the home page + sidebar totals). It
- * does this twice: forward (cited source → citing texts) into
- * app/data/citations/, and reversed (citing work → cited passages) into
- * app/data/cites/.
+ * Builds the site's data from the SCTA citations API, whose /export gives every
+ * citation in the archive with the divisions above both of its ends
+ * (https://scta.info/docs/citations-api/, "Everything at once").
  *
- * Run under tsx with a raised heap:
- *   NODE_OPTIONS=--max-old-space-size=8192 tsx scripts/build-citation-data.ts [INPUT_JSON]
+ * The index is written in both directions from the same citations:
+ *  - "forward" (cited source → passage → citing texts)
+ *  - "reverse" (citing work → paragraph → cited passages)
+ *
+ * For the pages, read when the site is built:
+ *   app/data/<citations|cites>/index.json, <work>.meta.json, <work>.facets.json
+ * For the browser, one compact file per book (its format: app/components/tree.ts):
+ *   public/data/<source|cites>/<work>/<book>.json
+ *
+ *   tsx scripts/build-citation-data.ts [URL or file]     (or CITATIONS_EXPORT)
  */
 
 import fs from "fs";
 import path from "path";
+import {
+  allPassages,
+  buildTree,
+  cleanTitle,
+  countCites,
+  encodeTitle,
+  type BookFile,
+  type NodeRow,
+} from "../app/components/tree";
+import type { BookMeta, Facets, SourceIndexEntry, SourceMeta } from "../app/components/types";
+import type { Direction } from "../app/components/wording";
 
-// ── Input / output paths ──────────────────────────────────────────────────────
-
-const INPUT =
-  process.argv[2] ||
-  process.env.CITATION_INDEX ||
-  "/Users/jcwitt/Projects/scta/scta-scikit/data/citation_index.json";
-
-const DATA_DIR = path.resolve(process.cwd(), "app/data");
-
-// The index is built in both directions from the same edges:
-//  - "forward" (cited source → passage → citing texts) into app/data/citations/
-//  - "reverse" (citing work → paragraph → cited passages) into app/data/cites/
-type Direction = "forward" | "reverse";
-const OUT_DIRS: Record<Direction, string> = {
-  forward: path.join(DATA_DIR, "citations"),
-  reverse: path.join(DATA_DIR, "cites"),
+const INPUT = process.argv[2] || process.env.CITATIONS_EXPORT || "https://scta.info/api/citations/v1/export";
+const ROOT = process.cwd();
+const OUT: Record<Direction, { pages: string; books: string }> = {
+  forward: { pages: path.join(ROOT, "app/data/citations"), books: path.join(ROOT, "public/data/source") },
+  reverse: { pages: path.join(ROOT, "app/data/cites"), books: path.join(ROOT, "public/data/cites") },
 };
 
-// ── Raw shapes (subset of citation_index.json) ────────────────────────────────
+// ── The export's records ──────────────────────────────────────────────────────
 
-interface Ancestor {
-  id?: string;
-  level?: number;
-  longTitle?: string | null;
-  author?: string | null;
-  authorTitle?: string | null;
-  order?: number | null;
-}
-interface Paragraph {
-  para_block: string;
-  ancestors: Ancestor[];
-}
-interface Entry {
-  citation_ancestors: Ancestor[];
-  paragraphs: Paragraph[];
+interface Header { record: "index"; built: string; works: number; resources: number; citations: number }
+interface WorkRecord { record: "work"; id: string; title: string | null; author_title: string | null }
+interface Resource { record: "resource"; id: string; title: string | null; type: string | null; level: number | null; order: number | null; parent: string | null; work: string | null }
+interface Citation { record: "citation"; element: string; kind: "quote" | "ref"; text: string | null; citing: string | null; cited: string | null; start: number | null; end: number | null }
+type AnyRecord = Header | WorkRecord | Resource | Citation;
+
+interface Export {
+  built: string;
+  works: Map<string, WorkRecord>;
+  resources: Map<string, Resource>;
+  citations: Citation[];
 }
 
-// ── Output shapes ─────────────────────────────────────────────────────────────
-
-interface CiteTrieNode {
-  label: string;
-  paras: { uri: string }[];
-  children: CiteTrieNode[];
-}
-interface Work {
-  title: string;
-  count: number;
-  paras: { uri: string }[];
-  children: CiteTrieNode[];
-}
-interface Group {
-  author: string;
-  count: number;
-  works: Work[];
-}
-interface Leaf {
-  id: string;
-  shortId: string;
-  label: string;
-  order: number;
-  citeCount: number;
-  groups: Group[];
-}
-interface CitationTrieNode {
-  label: string;
-  order: number;
-  paras: Leaf[];
-  children: CitationTrieNode[];
-}
-interface Book extends Omit<CitationTrieNode, "label"> {
-  id: string;
-  title: string;
-}
-
-// Mutable trie node used while building (children keyed by a Map to preserve
-// Python dict insertion order).
-interface MutTrie {
-  label?: string;
-  order?: number;
-  paras: Leaf[];
-  children: Map<string, MutTrie>;
-}
-interface MutBook extends MutTrie {
-  id: string;
-  title: string;
-  order: number;
-}
-
-// Some works have an empty top-level title, so their descendants' longTitles
-// come out as ", Liber primus". Drop that leading separator.
-function cleanTitle(t: string | null | undefined): string {
-  return (t || "").replace(/^(\s*,)+\s*/, "");
-}
-
-// ── Trie helpers (ports of the Python functions) ──────────────────────────────
-
-function insertCitationTrie(node: MutTrie, pathArr: Ancestor[], leaf: Leaf): void {
-  if (pathArr.length === 0) {
-    node.paras.push(leaf);
-    return;
+async function load(input: string): Promise<Export> {
+  let text: string;
+  if (/^https?:/.test(input)) {
+    const res = await fetch(input);
+    if (!res.ok) throw new Error(`${input} answered ${res.status}`);
+    text = await res.text();
+  } else {
+    text = fs.readFileSync(input, "utf-8");
   }
-  const head = pathArr[0];
-  const key = head.id || head.longTitle || "";
-  let child = node.children.get(key);
-  if (!child) {
-    child = {
-      label: cleanTitle(head.longTitle) || key.split("/").pop() || "",
-      order: head.order || 9999,
-      paras: [],
-      children: new Map(),
-    };
-    node.children.set(key, child);
+  let header: Header | undefined;
+  const works = new Map<string, WorkRecord>();
+  const resources = new Map<string, Resource>();
+  const citations: Citation[] = [];
+  for (const line of text.split("\n")) {
+    if (!line) continue;
+    const r = JSON.parse(line) as AnyRecord;
+    if (r.record === "index") header = r;
+    else if (r.record === "work") works.set(r.id, r);
+    else if (r.record === "resource") resources.set(r.id, r);
+    else if (r.record === "citation") citations.push(r);
   }
-  insertCitationTrie(child, pathArr.slice(1), leaf);
+  // a download that was cut off must not replace good data with part of it
+  if (!header || !header.citations || header.works !== works.size || header.resources !== resources.size || header.citations !== citations.length) {
+    throw new Error(`the export is incomplete: ${JSON.stringify(header)}, but read ${works.size} works, ${resources.size} resources, ${citations.length} citations`);
+  }
+  return { built: header.built, works, resources, citations };
 }
 
-function serializeCitationTrie(node: MutTrie): CitationTrieNode[] {
-  const children = [...node.children.values()].sort(
-    (a, b) => (a.order ?? 9999) - (b.order ?? 9999)
-  );
-  return children.map((c) => ({
-    label: c.label ?? "",
-    order: c.order ?? 9999,
-    paras: [...c.paras].sort((a, b) => a.order - b.order),
-    children: serializeCitationTrie(c),
-  }));
-}
+// ── Where a resource is ───────────────────────────────────────────────────────
 
-// Citing-text trie (divisions within a single work).
-interface MutCite {
-  paras: { uri: string }[];
-  children: Map<string, MutCite>;
-}
+interface Place { id: string; title: string | null; order: number | null; paragraph?: boolean }
 
-function buildCiteTrie(paras: { uri: string; divs: string[] }[]): MutCite {
-  const root: MutCite = { paras: [], children: new Map() };
-  for (const p of paras) {
-    let node = root;
-    for (const div of p.divs) {
-      let child = node.children.get(div);
-      if (!child) {
-        child = { paras: [], children: new Map() };
-        node.children.set(div, child);
-      }
-      node = child;
+// What can't be traced to a work (its id is mistyped in a text, or the graph
+// doesn't know it) is kept, in a group of its own.
+const UNPLACED: Place[] = [
+  { id: "unplaced", title: "Unplaced", order: null },
+  { id: "unplaced-passages", title: "Passages not traced to a work", order: null },
+];
+
+/** The path to a resource, from its work down to itself. */
+function placer({ resources, works }: Export) {
+  const known = new Map<string, Place[]>();
+  return (id: string): Place[] => {
+    let chain = known.get(id);
+    if (chain) return chain;
+    const up: Place[] = [];
+    const seen = new Set<string>();
+    let r = resources.get(id);
+    let top = r;
+    while (r && !seen.has(r.id)) {
+      seen.add(r.id);
+      up.unshift({ id: r.id, title: r.title, order: r.order, paragraph: r.type === "structureBlock" });
+      top = r;
+      r = r.parent ? resources.get(r.parent) : undefined;
     }
-    node.paras.push({ uri: p.uri });
-  }
-  return root;
-}
-
-function serializeCiteTrie(node: MutCite): CiteTrieNode[] {
-  const out: CiteTrieNode[] = [];
-  for (const [label, child] of node.children) {
-    out.push({ label, paras: child.paras, children: serializeCiteTrie(child) });
-  }
-  return out;
-}
-
-// ── Per-source build ──────────────────────────────────────────────────────────
-
-// The group (top-level heading under each leaf) for one linked text: in the
-// forward index the citing author; in the reverse index the cited source's
-// title (cited sources rarely carry an author).
-function groupLabel(anc: Ancestor[], direction: Direction): string {
-  if (direction === "reverse") {
-    const top = anc[0];
-    const title = top?.longTitle || top?.id?.split("/").pop() || "Unknown source";
-    const author = top?.authorTitle || top?.author;
-    return author ? `${author}, ${title}` : title;
-  }
-  const authorAnc = anc.find((a) => a.authorTitle || a.author);
-  return authorAnc ? (authorAnc.authorTitle || authorAnc.author)! : "Unknown";
-}
-
-function buildSource(sourceEntries: [string, Entry][], direction: Direction): Book[] {
-  const booksDict = new Map<string, MutBook>();
-
-  for (const [uri, entry] of sourceEntries) {
-    const ca = entry.citation_ancestors;
-    if (ca.length < 2) continue;
-
-    const bookNode = ca[1];
-    const bookId = bookNode.id || "";
-
-    let book = booksDict.get(bookId);
-    if (!book) {
-      book = {
-        id: bookId,
-        title: cleanTitle(bookNode.longTitle) || bookId.split("/").pop() || "",
-        order: bookNode.order || 9999,
-        paras: [],
-        children: new Map(),
-      };
-      booksDict.set(bookId, book);
+    if (!up.length) up.push({ id, title: null, order: null });
+    if (top?.level === 1) chain = up;
+    else {
+      // the chain is broken, but the graph may still say which work it is in
+      const work = resources.get(id)?.work;
+      const w = work ? works.get(work) : undefined;
+      chain = w && w.id !== up[0].id ? [{ id: w.id, title: w.title, order: null }, ...up] : [...UNPLACED, ...up];
     }
-
-    // author -> work -> [{uri, divs}]
-    const authorWorkMap = new Map<string, Map<string, { uri: string; divs: string[] }[]>>();
-    for (const p of entry.paragraphs) {
-      const anc = p.ancestors;
-      const author = groupLabel(anc, direction);
-      const workAnc = anc.find((a) => a.level === 2 && a.longTitle);
-      const work = cleanTitle(workAnc?.longTitle) || "Unknown work";
-      const divs = anc
-        .filter((a) => (a.level ?? 0) >= 3 && a.longTitle)
-        .map((a) => cleanTitle(a.longTitle));
-
-      if (!authorWorkMap.has(author)) authorWorkMap.set(author, new Map());
-      const works = authorWorkMap.get(author)!;
-      if (!works.has(work)) works.set(work, []);
-      works.get(work)!.push({ uri: p.para_block, divs });
-    }
-
-    const groups: Group[] = [];
-    for (const [author, works] of authorWorkMap) {
-      const workList: Work[] = [];
-      for (const [work, workParas] of works) {
-        const trie = buildCiteTrie(workParas);
-        workList.push({
-          title: work,
-          count: workParas.length,
-          paras: trie.paras,
-          children: serializeCiteTrie(trie),
-        });
-      }
-      groups.push({
-        author,
-        count: workList.reduce((s, w) => s + w.count, 0),
-        works: workList,
-      });
-    }
-
-    const leafNode = ca[ca.length - 1];
-    const pathArr = ca.length > 2 ? ca.slice(2, ca.length - 1) : [];
-    const sid = uri.split("/").pop() || uri;
-    // Forward leaves are cited passages ("v. 13"); reverse leaves are citing
-    // paragraphs, whose ids carry no meaningful number.
-    const label =
-      direction === "reverse"
-        ? "¶"
-        : `v. ${sid.includes("_") ? sid.slice(sid.lastIndexOf("_") + 1) : sid}`;
-
-    const leaf: Leaf = {
-      id: uri,
-      shortId: sid,
-      label,
-      order: leafNode.order || 9999,
-      citeCount: entry.paragraphs.length,
-      groups,
-    };
-
-    insertCitationTrie(book, pathArr, leaf);
-  }
-
-  const books = [...booksDict.values()].sort((a, b) => a.order - b.order);
-  return books.map((bk) => ({
-    id: bk.id,
-    title: bk.title,
-    order: bk.order,
-    paras: [...bk.paras].sort((a, b) => a.order - b.order),
-    children: serializeCitationTrie(bk),
-  }));
-}
-
-// ── Count helpers (ported from HTML_POST) ─────────────────────────────────────
-
-function countCitNode(node: { paras: Leaf[]; children: CitationTrieNode[] }): number {
-  return (
-    node.paras.reduce((s, p) => s + p.citeCount, 0) +
-    node.children.reduce((s, c) => s + countCitNode(c), 0)
-  );
-}
-function countPassages(node: { paras: Leaf[]; children: CitationTrieNode[] }): number {
-  return node.paras.length + node.children.reduce((s, c) => s + countPassages(c), 0);
-}
-function countCiteNode(node: CiteTrieNode): number {
-  return node.paras.length + node.children.reduce((s, c) => s + countCiteNode(c), 0);
-}
-
-// ── Facets (overview-page filter) ─────────────────────────────────────────────
-
-// Citation counts per (book, author, work) for a whole source, so the overview
-// page can filter its book list by author/work without loading every book's
-// tree. Strings are interned to keep the file small:
-//   { authors: string[], works: string[], rows: [book, author, work, count][] }
-interface Facets {
-  authors: string[];
-  works: string[];
-  rows: [number, number, number, number][];
-}
-
-function forEachLeaf(node: { paras: Leaf[]; children: CitationTrieNode[] }, fn: (l: Leaf) => void) {
-  node.paras.forEach(fn);
-  node.children.forEach((c) => forEachLeaf(c, fn));
-}
-
-function buildFacets(books: Book[]): Facets {
-  const authors: string[] = [];
-  const works: string[] = [];
-  const authorIdx = new Map<string, number>();
-  const workIdx = new Map<string, number>();
-  const intern = (m: Map<string, number>, list: string[], v: string) => {
-    let i = m.get(v);
-    if (i === undefined) {
-      i = list.length;
-      list.push(v);
-      m.set(v, i);
-    }
-    return i;
+    known.set(id, chain);
+    return chain;
   };
+}
 
-  const rows: [number, number, number, number][] = [];
-  books.forEach((book, bi) => {
-    const counts = new Map<string, number>();
-    forEachLeaf(book, (leaf) => {
-      for (const g of leaf.groups) {
-        const a = intern(authorIdx, authors, g.author);
-        for (const w of g.works) {
-          const key = `${a}|${intern(workIdx, works, w.title)}`;
-          counts.set(key, (counts.get(key) || 0) + w.count);
-        }
+// ── One direction ─────────────────────────────────────────────────────────────
+
+const urlSafe = (s: string) => s.replace(/[^a-zA-Z0-9_-]/g, "_");
+
+/** Collects one book's citations into the compact file. */
+class BookBuilder {
+  readonly file: BookFile = { nodes: [], cites: [], authors: {} };
+  private index = new Map<string, number>();
+
+  constructor(readonly id: string, readonly title: string, readonly order: number, private works: Export["works"]) {}
+
+  /** The index of the last node of a path, adding what isn't there yet. */
+  private node(chain: Place[]): number {
+    let parent = -1;
+    let above: string | null = null;
+    for (const p of chain) {
+      const key = `${parent} ${p.id}`;
+      let i = this.index.get(key);
+      if (i === undefined) {
+        i = this.file.nodes.length;
+        this.index.set(key, i);
+        const row: NodeRow = [p.id, encodeTitle(p.title, p.id, above), parent, p.order];
+        this.file.nodes.push(row);
+        const author = parent < 0 ? this.works.get(p.id)?.author_title : null;
+        if (author) this.file.authors[i] = author;
       }
+      parent = i;
+      above = p.title;
+    }
+    return parent;
+  }
+
+  add(own: Place[], far: Place[], c: Citation) {
+    this.file.cites.push([this.node(own), this.node(far), c.kind === "ref" ? 1 : 0, c.text ?? "", c.start, c.end]);
+  }
+}
+
+function buildDirection(data: Export, direction: Direction, place: (id: string) => Place[]) {
+  const works = new Map<string, { title: string; books: Map<string, BookBuilder> }>();
+  let skipped = 0;
+  for (const c of data.citations) {
+    if (!c.cited) {
+      skipped++; // it says that it cites something, but not what
+      continue;
+    }
+    // a quotation in a paragraph without an id is known by its own
+    const citing = place(c.citing ?? c.element);
+    const cited = place(c.cited);
+    let [own, far] = direction === "forward" ? [cited, citing] : [citing, cited];
+    // a citation of a work as a whole: a book of its own, so that it has a page
+    if (own.length === 1) own = [own[0], { id: "whole-work", title: "The work as a whole", order: -1 }, own[0]];
+    // the graph doesn't say which part of the work some paragraphs are in: together, not a book each
+    if (own.length === 2 && own[1].paragraph) {
+      own = [own[0], { id: "paragraphs", title: "Paragraphs outside any book", order: null }, own[1]];
+    }
+
+    const [top, bookPlace] = own;
+    let work = works.get(top.id);
+    if (!work) works.set(top.id, (work = { title: cleanTitle(top.title ?? "") || top.id, books: new Map() }));
+    // a book cited as a whole is also the passage in it
+    if (own.length === 2) own = [...own, bookPlace];
+    let book = work.books.get(bookPlace.id);
+    if (!book) {
+      book = new BookBuilder(bookPlace.id, cleanTitle(bookPlace.title ?? "") || bookPlace.id, bookPlace.order ?? Number.MAX_SAFE_INTEGER, data.works);
+      work.books.set(bookPlace.id, book);
+    }
+    book.add(own, far, c);
+  }
+
+  const { pages, books: booksDir } = OUT[direction];
+  for (const dir of [pages, booksDir]) {
+    fs.rmSync(dir, { recursive: true, force: true }); // nothing left from works that are gone
+    fs.mkdirSync(dir, { recursive: true });
+  }
+
+  const index: SourceIndexEntry[] = [];
+  for (const [shortId, work] of works) {
+    const books = [...work.books.values()].sort((a, b) => a.order - b.order);
+    const slugs = new Set<string>();
+    const metas: BookMeta[] = [];
+    const facets = new FacetBuilder();
+    fs.mkdirSync(path.join(booksDir, shortId));
+    books.forEach((book, bi) => {
+      const base = urlSafe(book.id.split("/").pop() || book.id) || "book";
+      let slug = base;
+      for (let n = 2; slugs.has(slug); n++) slug = `${base}-${n}`;
+      slugs.add(slug);
+      const passages = allPassages(buildTree(book.file, direction));
+      for (const p of passages)
+        for (const g of p.groups) for (const w of g.works) facets.add(bi, g.author, w.label, countCites(w));
+      metas.push({ slug, id: book.id, title: book.title, total: book.file.cites.length, passages: passages.length });
+      fs.writeFileSync(path.join(booksDir, shortId, `${slug}.json`), JSON.stringify(book.file));
     });
-    for (const [key, n] of counts) {
-      const [a, w] = key.split("|").map(Number);
-      rows.push([bi, a, w, n]);
-    }
-  });
-  return { authors, works, rows };
-}
-
-// ── HTML string renderers (ports of HTML_POST) ────────────────────────────────
-// Emit the exact compact markup the original tool produced. Building the tree as
-// a plain HTML string (rather than a React server-component tree) keeps the
-// exported page small — the fragment is injected via dangerouslySetInnerHTML and
-// never enters React's flight payload as an element tree.
-
-function esc(s: string): string {
-  if (!s) return "";
-  return String(s)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
-function safeId(s: string): string {
-  return String(s).replace(/[^a-zA-Z0-9_-]/g, "_");
-}
-
-// External-link icon jumping to the SCTA viewer for a resource id. Kept in sync
-// with app/components/ExtLink.tsx (same icon, used in the comparison modal).
-const VIEWER_BASE = "https://scta.lombardpress.org/res?resourceid=";
-const EXT_ICON =
-  '<svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>';
-function extLink(resourceUri: string, title: string): string {
-  return `<a class="ext-link" href="${VIEWER_BASE}${esc(
-    resourceUri
-  )}" target="_blank" rel="noopener" title="${esc(title)}">${EXT_ICON}</a>`;
-}
-
-function renderParaEntry(uri: string, indent: number): string {
-  return `<div class="para-entry" style="padding-left:${indent}px"><a class="para-uri" href="${esc(
-    uri
-  )}" target="_blank" rel="noopener" title="Click to view and compare with the source text">${esc(
-    uri
-  )}</a>${extLink(uri, "Open citing text in SCTA viewer")}</div>`;
-}
-
-function renderCitationRow(label: string, uri: string, indent: number): string {
-  return `<div class="citation-row" style="padding-left:${indent}px"><div class="citation-path">${esc(
-    label
-  )}</div><div class="citation-link"><a class="para-uri" href="${esc(
-    uri
-  )}" target="_blank" rel="noopener" title="Click to view and compare with the source text">${esc(
-    uri
-  )}</a>${extLink(uri, "Open citing text in SCTA viewer")}</div></div>`;
-}
-
-// Renders one node of the author/work/division chain, collapsing any run of
-// single-branch levels into a single row instead of a chain of nested
-// headers that each just repeat the same lone citation. A node's own label
-// (via CiteTrieNode.label / Work.title) already carries the full ancestor
-// path, so once a run of single-branch levels bottoms out — either at the
-// lone citing paragraph, or at the first real fork — we only need to render
-// that final node's label, not every intermediate one.
-function renderChain(
-  label: string,
-  paras: { uri: string }[],
-  children: CiteTrieNode[],
-  indent: number,
-  headerClass: "work-group" | "div-group"
-): string {
-  const branchCount = paras.length + children.length;
-
-  if (branchCount === 1 && paras.length === 1) {
-    return renderCitationRow(label, paras[0].uri, indent);
-  }
-  if (branchCount === 1 && children.length === 1) {
-    const only = children[0];
-    return renderChain(only.label, only.paras, only.children, indent, "div-group");
-  }
-
-  // Real fork: render one header for this level, with its own paras plus a
-  // recursively-collapsed row for each child branch.
-  const cnt = paras.length + children.reduce((s, c) => s + countCiteNode(c), 0);
-  let body = "";
-  for (const p of paras) body += renderParaEntry(p.uri, indent + 16);
-  for (const c of children) {
-    body += renderChain(c.label, c.paras, c.children, indent + 16, "div-group");
-  }
-  const short = headerClass === "work-group" ? "work" : "div";
-  const labelClass = short === "work" ? "work-title" : "div-label";
-  return `<div class="${headerClass}"><div class="${short}-header" style="padding:5px 12px 5px ${indent}px"><span class="${short}-toggle">►</span><span class="${labelClass}">${esc(
-    label
-  )}</span><span class="group-count">${cnt}</span></div><div class="${short}-body">${body}</div></div>`;
-}
-
-function renderWorksList(works: Work[], indent: number): string {
-  let h = "";
-  for (const w of works) h += renderChain(w.title, w.paras, w.children, indent, "work-group");
-  return h;
-}
-
-function renderGroups(groups: Group[]): string {
-  let h = "";
-  for (const g of groups) {
-    h += `<div class="author-group"><div class="author-header"><span class="author-toggle">►</span><span class="author-name">${esc(
-      g.author
-    )}</span><span class="group-count">${g.count} citation${g.count !== 1 ? "s" : ""}</span></div><div class="author-body">${renderWorksList(
-      g.works,
-      40
-    )}</div></div>`;
-  }
-  return h;
-}
-
-function renderVerse(v: Leaf, headerIndent: number): string {
-  return `<div class="verse-row" id="v-${safeId(v.id)}" data-source-id="${esc(
-    v.id
-  )}" data-source-label="${esc(v.label)} (${esc(v.shortId)})"><div class="verse-header" style="padding:8px 8px 8px ${headerIndent}px"><span class="verse-toggle">►</span><span class="verse-label">${esc(v.label).replace(
-    " ",
-    "&nbsp;"
-  )}<span class="verse-shortid">${esc(v.shortId)}</span></span><span class="verse-badge">${v.citeCount}</span>${extLink(
-    v.id,
-    "Open passage in SCTA viewer"
-  )}</div><div class="verse-cites">${renderGroups(v.groups)}</div></div>`;
-}
-
-function renderCitationTrie(node: { paras: Leaf[]; children: CitationTrieNode[] }, depth: number): string {
-  const indent = 32 + depth * 16;
-  let h = "";
-  for (const v of node.paras) h += renderVerse(v, indent);
-  for (const child of node.children) {
-    const cnt = countCitNode(child);
-    h += `<div class="cit-node"><div class="cit-header" style="padding:10px 8px 10px ${indent}px"><span class="cit-toggle">►</span><span class="cit-label">${esc(
-      child.label
-    )}</span><span class="cit-count">${cnt}</span></div><div class="cit-body">${renderCitationTrie(
-      child,
-      depth + 1
-    )}</div></div>`;
-  }
-  return h;
-}
-
-// The book's title and totals are rendered by the page header (app/components
-// /PageHeader.tsx), shared with the overview page, so the fragment is the tree only.
-function renderBook(book: Book, direction: Direction): string {
-  return `<section class="book-section" id="book-${safeId(book.id)}" data-direction="${direction}">${renderCitationTrie(
-    book,
-    0
-  )}</section>`;
-}
-
-// ── Reversal ──────────────────────────────────────────────────────────────────
-
-// Flip every edge: key the index by citing paragraph, whose "citation
-// ancestors" become its own ancestor chain and whose "paragraphs" become the
-// passages it cites (each carrying the cited passage's ancestor chain). The
-// result has the same shape as the forward index, so it runs through the same
-// build + render pipeline.
-function reverseIndex(citationIndex: Record<string, Entry>): Record<string, Entry> {
-  const reversed: Record<string, Entry> = {};
-  for (const [citedUri, entry] of Object.entries(citationIndex)) {
-    for (const p of entry.paragraphs) {
-      let r = reversed[p.para_block];
-      if (!r) {
-        r = { citation_ancestors: p.ancestors, paragraphs: [] };
-        reversed[p.para_block] = r;
-      }
-      r.paragraphs.push({ para_block: citedUri, ancestors: entry.citation_ancestors });
-    }
-  }
-  return reversed;
-}
-
-// ── Emit one direction ────────────────────────────────────────────────────────
-
-function emitIndex(citationIndex: Record<string, Entry>, direction: Direction): void {
-  const outDir = OUT_DIRS[direction];
-
-  // Group entries by their top-level source (ca[0].id).
-  const bySource = new Map<string, [string, Entry][]>();
-  const sourceTitles = new Map<string, string>();
-  const sourceAuthors = new Map<string, string>();
-  for (const [uri, entry] of Object.entries(citationIndex)) {
-    const ca = entry.citation_ancestors;
-    if (!ca || ca.length === 0) continue;
-    const srcId = ca[0].id;
-    if (!srcId) continue;
-    if (!bySource.has(srcId)) {
-      bySource.set(srcId, []);
-      sourceTitles.set(srcId, ca[0].longTitle || srcId.split("/").pop() || srcId);
-    }
-    // Citing works share generic titles ("Commentarius in libros
-    // Sententiarum"), so carry the author along to tell them apart.
-    const author = ca.find((a) => a.authorTitle || a.author);
-    if (author && !sourceAuthors.has(srcId)) {
-      sourceAuthors.set(srcId, (author.authorTitle || author.author)!);
-    }
-    bySource.get(srcId)!.push([uri, entry]);
-  }
-  console.log(`[${direction}] Found ${bySource.size} distinct top-level works`);
-
-  // Start clean so removed sources/books don't leave stale fragments behind.
-  fs.rmSync(outDir, { recursive: true, force: true });
-  fs.mkdirSync(outDir, { recursive: true });
-
-  const index: {
-    id: string;
-    shortId: string;
-    title: string;
-    author?: string;
-    totalPassages: number;
-    totalCitations: number;
-  }[] = [];
-
-  for (const [srcId, entries] of bySource) {
-    const shortId = srcId.replace(/\/$/, "").split("/").pop() || srcId;
-    const books = buildSource(entries, direction);
-
-    const totalCitations = books.reduce((s, b) => s + countCitNode(b), 0);
-    const totalPassages = books.reduce((s, b) => s + countPassages(b), 0);
-    const title = sourceTitles.get(srcId) || shortId;
-    const author = sourceAuthors.get(srcId);
-
-    // Assign a URL-safe slug to each book (unique within the source) and
-    // pre-render each book to its own compact HTML fragment, so no single page
-    // ever carries the whole source. This keeps every page small as the corpus
-    // grows. <outDir>/<shortId>/<bookSlug>.html
-    const usedSlugs = new Map<string, number>();
-    const bookMetas = books.map((b) => {
-      const base = safeId(b.id.split("/").pop() || b.id) || "book";
-      const seen = usedSlugs.get(base) || 0;
-      const slug = seen === 0 ? base : `${base}-${seen + 1}`;
-      usedSlugs.set(base, seen + 1);
-      return {
-        slug,
-        id: b.id,
-        title: b.title,
-        total: countCitNode(b),
-        passages: countPassages(b),
-        book: b,
-      };
-    });
-
-    const srcDir = path.join(outDir, shortId);
-    fs.mkdirSync(srcDir, { recursive: true });
-    for (const bm of bookMetas) {
-      fs.writeFileSync(path.join(srcDir, `${bm.slug}.html`), renderBook(bm.book, direction));
-    }
-
-    const meta = {
-      id: srcId,
+    const entry: SourceIndexEntry = {
+      id: shortId,
       shortId,
-      title,
-      author,
-      totalPassages,
-      totalCitations,
-      books: bookMetas.map(({ book: _book, ...bm }) => bm),
+      title: work.title,
+      author: data.works.get(shortId)?.author_title ?? undefined,
+      totalPassages: metas.reduce((s, b) => s + b.passages, 0),
+      totalCitations: metas.reduce((s, b) => s + b.total, 0),
     };
-    fs.writeFileSync(path.join(outDir, `${shortId}.meta.json`), JSON.stringify(meta));
-    fs.writeFileSync(path.join(outDir, `${shortId}.facets.json`), JSON.stringify(buildFacets(books)));
-
-    index.push({ id: srcId, shortId, title, author, totalPassages, totalCitations });
+    index.push(entry);
+    const meta: SourceMeta = { ...entry, built: data.built, books: metas };
+    fs.writeFileSync(path.join(pages, `${shortId}.meta.json`), JSON.stringify(meta));
+    fs.writeFileSync(path.join(pages, `${shortId}.facets.json`), JSON.stringify(facets.done()));
   }
 
-  // Sort index by citation count (desc) so the home page leads with the richest.
-  index.sort((a, b) => b.totalCitations - a.totalCitations);
-  fs.writeFileSync(path.join(outDir, "index.json"), JSON.stringify(index, null, 2));
+  // Most citations first; what has no place, last.
+  const rank = (e: SourceIndexEntry) => (e.id === UNPLACED[0].id ? -1 : e.totalCitations);
+  index.sort((a, b) => rank(b) - rank(a));
+  fs.writeFileSync(path.join(pages, "index.json"), JSON.stringify(index, null, 2));
 
   const total = index.reduce((s, e) => s + e.totalCitations, 0);
-  console.log(`[${direction}] Wrote ${index.length} works (${total} citations) + index.json to ${outDir}`);
+  const lost = index.find((e) => e.id === UNPLACED[0].id)?.totalCitations ?? 0;
+  console.log(`[${direction}] ${index.length} works, ${total} citations (${lost} unplaced; ${skipped} left out: they don't say what they cite)`);
 }
 
-// ── Main ──────────────────────────────────────────────────────────────────────
+// Citation counts by (book, author, work), so that an overview page can filter
+// its books without loading them. Names are stored once.
+class FacetBuilder {
+  private names = { authors: new Map<string, number>(), works: new Map<string, number>() };
+  private counts = new Map<string, number>();
+  private n(kind: "authors" | "works", name: string) {
+    const m = this.names[kind];
+    if (!m.has(name)) m.set(name, m.size);
+    return m.get(name)!;
+  }
+  add(book: number, author: string, work: string, count: number) {
+    const key = `${book}|${this.n("authors", author)}|${this.n("works", work)}`;
+    this.counts.set(key, (this.counts.get(key) ?? 0) + count);
+  }
+  done(): Facets {
+    return {
+      authors: [...this.names.authors.keys()],
+      works: [...this.names.works.keys()],
+      rows: [...this.counts].map(([key, n]) => [...key.split("|").map(Number), n] as Facets["rows"][number]),
+    };
+  }
+}
 
-function main() {
+async function main() {
   console.log(`Loading ${INPUT} ...`);
-  const raw = fs.readFileSync(INPUT, "utf-8");
-  const citationIndex: Record<string, Entry> = JSON.parse(raw);
-  console.log(`Loaded ${Object.keys(citationIndex).length} entries`);
-
-  emitIndex(citationIndex, "forward");
-  emitIndex(reverseIndex(citationIndex), "reverse");
+  const data = await load(INPUT);
+  console.log(`${data.citations.length} citations, index built ${data.built}`);
+  const place = placer(data);
+  buildDirection(data, "forward", place);
+  buildDirection(data, "reverse", place);
 }
 
-main();
+main().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});

@@ -48,14 +48,10 @@ export function getFacets(direction: Direction, work: string): Facets | null {
   }
 }
 
-export function getBookFragment(direction: Direction, work: string, book: string): string | null {
-  try {
-    const p = path.join(DIRECTIONS[direction].dir, work, `${book}.html`);
-    if (!fs.existsSync(p)) return null;
-    return fs.readFileSync(p, "utf-8");
-  } catch {
-    return null;
-  }
+/** Where the browser finds a book's citations (public/data). The version keeps it from using a cached older one. */
+export function bookFile(direction: Direction, meta: SourceMeta, book: string): string {
+  const base = process.env.NEXT_PUBLIC_BASE_PATH ?? "";
+  return `${base}/data${DIRECTIONS[direction].basePath}/${meta.shortId}/${book}.json?v=${encodeURIComponent(meta.built)}`;
 }
 
 function metaNames(direction: Direction): string[] {

@@ -128,7 +128,7 @@ a:hover{text-decoration:underline}
 .div-label{flex:1}
 .div-body{display:none}
 .div-group.open .div-body{display:block}
-.para-entry{display:flex;flex-direction:row;align-items:center;gap:6px;padding:4px 0;border-bottom:1px solid var(--border)}
+.para-entry{padding:5px 0;border-bottom:1px solid var(--border)}
 .para-entry:last-child{border-bottom:none}
 .para-uri{font-family:var(--font-mono);font-size:10px;color:var(--accent);word-break:break-all;opacity:.75;cursor:pointer;flex:1;min-width:0}
 .para-uri:hover{opacity:1;text-decoration:underline}
@@ -139,6 +139,12 @@ a:hover{text-decoration:underline}
 .citation-path{font-size:12px;font-style:italic;color:var(--text);margin-bottom:2px}
 .citation-link{display:inline-flex;align-items:center;gap:6px;max-width:100%}
 .citation-link .para-uri{flex:0 1 auto}
+/* The quotations and references themselves */
+.cite-quote{font-size:13px;line-height:1.45;color:var(--text);margin:1px 12px 3px 0}
+.cite-text{font-family:var(--font-serif)}
+.cite-about{font-size:11px;color:var(--text-muted);white-space:nowrap;margin-left:4px}
+.tree-status{padding:20px 32px;font-size:13px;color:var(--text-muted)}
+.tree-retry{color:var(--accent);text-decoration:underline}
 /* External "open in SCTA viewer" link icon */
 .ext-link{display:inline-flex;align-items:center;justify-content:center;color:var(--text-muted);opacity:.6;flex-shrink:0;line-height:0;cursor:pointer}
 .ext-link:hover{opacity:1;color:var(--accent);text-decoration:none}
@@ -152,17 +158,31 @@ a:hover{text-decoration:underline}
 .cmp-title .cmp-source{color:var(--text-muted);font-family:var(--font-mono);font-size:12px}
 .cmp-close{font-size:22px;line-height:1;color:var(--text-muted);padding:0 6px}
 .cmp-close:hover{color:var(--text)}
-.cmp-status,.cmp-loading{padding:20px;color:var(--text-muted);font-size:13px}
-.cmp-body{display:grid;grid-template-columns:1fr 1fr;gap:0;overflow:auto}
-.cmp-col{padding:16px 18px;min-width:0}
-.cmp-col:first-child{border-right:1px solid var(--border)}
-.cmp-col-title{font-size:11px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:var(--text-muted);margin-bottom:4px}
-.cmp-uri{display:flex;align-items:center;gap:6px;font-family:var(--font-mono);font-size:10px;color:var(--accent);opacity:.7;margin-bottom:12px}
-.cmp-uri .cmp-uri-text{word-break:break-all;min-width:0}
-.cmp-uri .ext-link{opacity:.8}
+.cmp-status{padding:20px;color:var(--text-muted);font-size:13px}
+.cmp-links{display:flex;align-items:center;gap:6px;margin-left:auto;font-size:11px;color:var(--text-muted)}
+.cmp-links .ext-link{margin-right:8px}
+.cmp-body{overflow:auto;padding:0;min-height:120px}
+/* PassagePanel (lbp-components): in this site's colours, here and in its word menu, which opens on the page itself */
+body{
+  --lbp-surface:var(--surface);--lbp-surface-raised:var(--surface);--lbp-surface-sunken:var(--main-bg);--lbp-surface-tint:var(--accent-soft);
+  --lbp-ink:var(--text);--lbp-muted:var(--text-muted);--lbp-border:var(--border);--lbp-border-soft:var(--border);
+  --lbp-primary:var(--accent);--lbp-primary-strong:var(--accent);--lbp-primary-tint:var(--accent-soft);
+  --lbp-highlight:color-mix(in srgb,#d9a520 38%,var(--surface));
+  --lbp-text-size:16px;
+}
+.cmp-body .lbp-passage-panel>.lbp-passage-note{padding:20px}
+.cmp-body .lbp-passage-panel.two{gap:0}
+/* each text scrolls to its own marked words */
+.cmp-body .lbp-passage-panel.two>div{padding:16px 18px;max-height:calc(90vh - 60px);overflow:auto}
+/* the citing text is the panel's own passage, so that it shows even without its source; it reads first */
+.cmp-body .lbp-passage-panel.two>:last-child{order:-1;border-right:1px solid var(--border)}
+.cmp-body .lbp-passage-panel.two>div::before{content:"Source";display:block;font-size:11px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:var(--text-muted);margin-bottom:6px}
+.cmp-body .lbp-passage-panel.two>div:last-child::before{content:"Citing text"}
 @media (max-width:760px){
-  .cmp-body{grid-template-columns:1fr}
-  .cmp-col:first-child{border-right:none;border-bottom:1px solid var(--border)}
+  .cmp-overlay{padding:8px}
+  .cmp-links{display:none}
+  .cmp-body .lbp-passage-panel.two>div{max-height:none}
+  .cmp-body .lbp-passage-panel.two>:last-child{border-right:none;border-bottom:1px solid var(--border)}
 }
 
 /* ── Home page ─────────────────────────────────────────────────────────────── */

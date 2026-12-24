@@ -5,18 +5,17 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import Sidebar from "./Sidebar";
-import CitationInteractions from "./CitationInteractions";
-import CitationFilter from "./CitationFilter";
+import BookTree from "./BookTree";
 import SourceGrid from "./SourceGrid";
 import BookToc from "./BookToc";
 import { WORDING } from "./wording";
 import PageHeader from "./PageHeader";
 import {
   DIRECTIONS,
-  getBookFragment,
   getFacets,
   getIndex,
   getMeta,
+  bookFile,
   other,
   type Direction,
 } from "./data";
@@ -62,7 +61,7 @@ export function HomeView({ direction }: { direction: Direction }) {
           ))}
         </nav>
         <div className="home-stats">
-          {sources.length.toLocaleString()} {noun} · {WORDING[direction].homeTimes(totalCitations)} ·{" "}
+          {sources.filter((e) => e.id !== "unplaced").length.toLocaleString()} {noun} · {WORDING[direction].homeTimes(totalCitations)} ·{" "}
           {WORDING[direction].units(totalPassages)}
         </div>
         <SourceGrid direction={direction} sources={sources} basePath={basePath} noun={noun} />
@@ -133,9 +132,8 @@ export function BookView({
   book: string;
 }) {
   const meta = getMeta(direction, work);
-  const fragment = getBookFragment(direction, work, book);
   const bookMeta = meta?.books.find((b) => b.slug === book);
-  if (!meta || !bookMeta || fragment === null) notFound();
+  if (!meta || !bookMeta) notFound();
   const { basePath } = DIRECTIONS[direction];
 
   return (
@@ -161,10 +159,8 @@ export function BookView({
             WORDING[direction].units(bookMeta.passages),
           ]}
         />
-        <CitationFilter targetId="citation-tree" direction={direction} />
-        <div id="citation-tree" dangerouslySetInnerHTML={{ __html: fragment }} />
+        <BookTree key={book} src={bookFile(direction, meta, book)} direction={direction} />
       </main>
-      <CitationInteractions targetId="citation-tree" />
     </>
   );
 }
