@@ -97,6 +97,6 @@ npm run dev
 # Full static export (runs build:data then next build → ./out)
 npm run build
 
-# Deploy the exported site
-npm run sync
+# Publish ./out to GitHub Pages (lombardpress.org/index-scholasticus)
+npm run deploy
 ```
