@@ -32,6 +32,13 @@ It also runs the other way: for each *citing* work (Summa Halensis, Aquinas'
   - "Paragraphs outside any book": the graph knows the work, not the part of it.
 - **Not included:** quotations marked with the older `ana="#hebr11_1"` instead of
   `source`, which the citations API doesn't read.
+- **Matrix** (`/matrix`): who cites what as a table of counts, whose rows and columns can be whole works, the parts of
+  one work, or the same part in every work (book 1, distinction 17 of every commentary). The table is `lbp-components`'
+  `CitationMatrix`; it counts in the browser, from one file the build writes, `public/data/matrix.json`: every citation
+  counted by the divisions its two ends are in (`app/components/counts.ts`; under 1 MB compressed). What is shown is in the
+  URL. A number opens its citations (`CellCitations`, `cell.ts`), read from the citing books' own files. The shared
+  parts, authors' dates and work groups come from fields of the export that scta-api added in December 2026; with an
+  older export the build warns and the matrix does without them.
 - **Pages** (App Router, `output: 'export'`). Both directions share the views
   in `app/components/views.tsx` and the data readers in `app/components/data.ts`:
   - `/` — list of all cited sources; `/cites` — list of all citing works (tabs).
@@ -63,7 +70,7 @@ It also runs the other way: for each *citing* work (Summa Halensis, Aquinas'
 
 ## Local dependency: lbp-components (npm link)
 
-`PassagePanel` comes from the sibling component library `lbp-components`, consumed via
+`PassagePanel` and `CitationMatrix` come from the sibling component library `lbp-components`, consumed via
 `npm link` (it is intentionally **not** listed in `package.json`). Set it up once:
 
 ```bash

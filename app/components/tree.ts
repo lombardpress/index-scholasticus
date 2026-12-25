@@ -36,7 +36,7 @@ export function encodeTitle(title: string | null, id: string, parent: string | n
   return `=${title}`;
 }
 
-function decodeTitles(nodes: NodeRow[]): string[] {
+export function decodeTitles(nodes: NodeRow[]): string[] {
   const titles: string[] = [];
   const title = (i: number): string => {
     if (titles[i] === undefined) {
@@ -224,7 +224,7 @@ export function citesBetween(p: Passage, far: string): Cite[] {
 // text is looked for in the titles all the way down to the paragraph, and in the
 // paragraph's address; where a title matches, everything under it is kept.
 
-const uri = (id: string) => (/^https?:/.test(id) ? id : `http://scta.info/resource/${id}`);
+export const uri = (id: string) => (/^https?:/.test(id) ? id : `http://scta.info/resource/${id}`);
 
 function filterNode(n: CiteNode, wanted: string): CiteNode | null {
   if (n.label.toLowerCase().includes(wanted)) return n;

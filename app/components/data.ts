@@ -54,6 +54,19 @@ export function bookFile(direction: Direction, meta: SourceMeta, book: string): 
   return `${base}/data${DIRECTIONS[direction].basePath}/${meta.shortId}/${book}.json?v=${encodeURIComponent(meta.built)}`;
 }
 
+/** When the matrix's counts were built, or null before the first build. */
+export function getMatrixMeta(): { built: string; total: number } | null {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(DATA_DIR, "matrix.json"), "utf-8"));
+  } catch {
+    return null;
+  }
+}
+
+export function matrixFile(meta: { built: string }): string {
+  return `${process.env.NEXT_PUBLIC_BASE_PATH ?? ""}/data/matrix.json?v=${encodeURIComponent(meta.built)}`;
+}
+
 function metaNames(direction: Direction): string[] {
   try {
     return fs.readdirSync(DIRECTIONS[direction].dir).filter((n) => n.endsWith(".meta.json"));

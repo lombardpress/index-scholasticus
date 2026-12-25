@@ -13,6 +13,8 @@
  *   app/data/<citations|cites>/index.json, <work>.meta.json, <work>.facets.json
  * For the browser, one compact file per book (its format: app/components/tree.ts):
  *   public/data/<source|cites>/<work>/<book>.json
+ * and for the matrix page, every citation counted by division (app/components/counts.ts):
+ *   public/data/matrix.json, and app/data/matrix.json with what the page itself says about it
  *
  *   tsx scripts/build-citation-data.ts [URL or file]     (or CITATIONS_EXPORT)
  */
@@ -28,6 +30,7 @@ import {
   type BookFile,
   type NodeRow,
 } from "../app/components/tree";
+import { CountsBuilder, type CountsFile } from "../app/components/counts";
 import type { BookMeta, Facets, SourceIndexEntry, SourceMeta } from "../app/components/types";
 import type { Direction } from "../app/components/wording";
 
@@ -41,13 +44,17 @@ const OUT: Record<Direction, { pages: string; books: string }> = {
 // ── The export's records ──────────────────────────────────────────────────────
 
 interface Header { record: "index"; built: string; works: number; resources: number; citations: number }
-interface WorkRecord { record: "work"; id: string; title: string | null; author_title: string | null }
-interface Resource { record: "resource"; id: string; title: string | null; type: string | null; level: number | null; order: number | null; parent: string | null; work: string | null }
+interface WorkRecord { record: "work"; id: string; title: string | null; author_title: string | null; author_born?: number | null; author_died?: number | null; groups?: string[] }
+interface Group { record: "group"; id: string; title: string | null }
+interface ExpressionType { record: "expression_type"; id: string; title: string | null; parent: string | null }
+interface Resource { record: "resource"; id: string; title: string | null; label: string | null; type: string | null; level: number | null; order: number | null; parent: string | null; work: string | null; expression_types?: string[] }
 interface Citation { record: "citation"; element: string; kind: "quote" | "ref"; text: string | null; citing: string | null; cited: string | null; start: number | null; end: number | null }
-type AnyRecord = Header | WorkRecord | Resource | Citation;
+type AnyRecord = Header | Group | ExpressionType | WorkRecord | Resource | Citation;
 
 interface Export {
   built: string;
+  groups: Group[];
+  types: ExpressionType[];
   works: Map<string, WorkRecord>;
   resources: Map<string, Resource>;
   citations: Citation[];
@@ -63,6 +70,8 @@ async function load(input: string): Promise<Export> {
     text = fs.readFileSync(input, "utf-8");
   }
   let header: Header | undefined;
+  const groups: Group[] = [];
+  const types: ExpressionType[] = [];
   const works = new Map<string, WorkRecord>();
   const resources = new Map<string, Resource>();
   const citations: Citation[] = [];
@@ -70,6 +79,8 @@ async function load(input: string): Promise<Export> {
     if (!line) continue;
     const r = JSON.parse(line) as AnyRecord;
     if (r.record === "index") header = r;
+    else if (r.record === "group") groups.push(r);
+    else if (r.record === "expression_type") types.push(r);
     else if (r.record === "work") works.set(r.id, r);
     else if (r.record === "resource") resources.set(r.id, r);
     else if (r.record === "citation") citations.push(r);
@@ -78,7 +89,8 @@ async function load(input: string): Promise<Export> {
   if (!header || !header.citations || header.works !== works.size || header.resources !== resources.size || header.citations !== citations.length) {
     throw new Error(`the export is incomplete: ${JSON.stringify(header)}, but read ${works.size} works, ${resources.size} resources, ${citations.length} citations`);
   }
-  return { built: header.built, works, resources, citations };
+  if (!types.length) console.warn("the export has no expression types: the matrix can't show the same part in every work");
+  return { built: header.built, groups, types, works, resources, citations };
 }
 
 // ── Where a resource is ───────────────────────────────────────────────────────
@@ -158,7 +170,8 @@ class BookBuilder {
   }
 }
 
-function buildDirection(data: Export, direction: Direction, place: (id: string) => Place[]) {
+/** Writes one direction's files. Returns the files of each work's books, by the id of the book. */
+function buildDirection(data: Export, direction: Direction, place: (id: string) => Place[]): CountsFile["books"] {
   const works = new Map<string, { title: string; books: Map<string, BookBuilder> }>();
   let skipped = 0;
   for (const c of data.citations) {
@@ -197,17 +210,20 @@ function buildDirection(data: Export, direction: Direction, place: (id: string) 
   }
 
   const index: SourceIndexEntry[] = [];
+  const files: CountsFile["books"] = {};
   for (const [shortId, work] of works) {
     const books = [...work.books.values()].sort((a, b) => a.order - b.order);
     const slugs = new Set<string>();
     const metas: BookMeta[] = [];
     const facets = new FacetBuilder();
     fs.mkdirSync(path.join(booksDir, shortId));
+    files[shortId] = {};
     books.forEach((book, bi) => {
       const base = urlSafe(book.id.split("/").pop() || book.id) || "book";
       let slug = base;
       for (let n = 2; slugs.has(slug); n++) slug = `${base}-${n}`;
       slugs.add(slug);
+      files[shortId][book.id] = slug;
       const passages = allPassages(buildTree(book.file, direction));
       for (const p of passages)
         for (const g of p.groups) for (const w of g.works) facets.add(bi, g.author, w.label, countCites(w));
@@ -236,6 +252,41 @@ function buildDirection(data: Export, direction: Direction, place: (id: string) 
   const total = index.reduce((s, e) => s + e.totalCitations, 0);
   const lost = index.find((e) => e.id === UNPLACED[0].id)?.totalCitations ?? 0;
   console.log(`[${direction}] ${index.length} works, ${total} citations (${lost} unplaced; ${skipped} left out: they don't say what they cite)`);
+  return files;
+}
+
+// ── The matrix ────────────────────────────────────────────────────────────────
+
+function buildMatrix(data: Export, place: (id: string) => Place[], books: CountsFile["books"]) {
+  const counts = new CountsBuilder(data.types, data.groups, (id) => {
+    const w = data.works.get(id);
+    return w && { author: w.author_title, born: w.author_born, died: w.author_died, groups: w.groups ?? [] };
+  });
+  // the divisions above a paragraph; what can't be placed is one row, not a row for each mistyped id
+  const divisions = (id: string) => {
+    const chain = place(id);
+    const kept = chain[0].id === UNPLACED[0].id ? [chain[0]] : chain.filter((p) => !p.paragraph);
+    return kept.map((p) => {
+      const r = data.resources.get(p.id);
+      return { id: p.id, label: r?.label || p.title, order: p.order, types: r?.expression_types ?? [] };
+    });
+  };
+  const known = new Map<string, ReturnType<typeof divisions>>();
+  const of = (id: string) => {
+    if (!known.has(id)) known.set(id, divisions(id));
+    return known.get(id)!;
+  };
+  let total = 0;
+  for (const c of data.citations) {
+    if (!c.cited) continue;
+    counts.add(of(c.citing ?? c.element), of(c.cited), c.kind === "ref");
+    total++;
+  }
+  const file = counts.file(data.built, books);
+  const text = JSON.stringify(file);
+  fs.writeFileSync(path.join(ROOT, "public/data/matrix.json"), text);
+  fs.writeFileSync(path.join(ROOT, "app/data/matrix.json"), JSON.stringify({ built: data.built, total }));
+  console.log(`[matrix] ${total} citations between ${file.pairs.length / 4} pairs of divisions, ${(text.length / 1e6).toFixed(1)} MB`);
 }
 
 // Citation counts by (book, author, work), so that an overview page can filter
@@ -267,7 +318,8 @@ async function main() {
   console.log(`${data.citations.length} citations, index built ${data.built}`);
   const place = placer(data);
   buildDirection(data, "forward", place);
-  buildDirection(data, "reverse", place);
+  const books = buildDirection(data, "reverse", place);
+  buildMatrix(data, place, books);
 }
 
 main().catch((e) => {

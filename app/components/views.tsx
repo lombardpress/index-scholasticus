@@ -25,6 +25,29 @@ const COPY: Record<Direction, { tab: string }> = {
   reverse: { tab: "Citing works" },
 };
 
+const TABS = [
+  { id: "forward", href: "/", label: COPY.forward.tab },
+  { id: "reverse", href: "/cites", label: COPY.reverse.tab },
+  { id: "matrix", href: "/matrix", label: "Matrix" },
+];
+
+export function HomeTabs({ active }: { active: Direction | "matrix" }) {
+  return (
+    <nav className="home-tabs" aria-label="Index">
+      {TABS.map((t) => (
+        <Link
+          key={t.id}
+          href={t.href}
+          className={"home-tab" + (t.id === active ? " active" : "")}
+          aria-current={t.id === active ? "page" : undefined}
+        >
+          {t.label}
+        </Link>
+      ))}
+    </nav>
+  );
+}
+
 export function HomeView({ direction }: { direction: Direction }) {
   const sources = getIndex(direction);
   const totalPassages = sources.reduce((s, e) => s + e.totalPassages, 0);
@@ -48,18 +71,7 @@ export function HomeView({ direction }: { direction: Direction }) {
             </a>
           </div>
         </div>
-        <nav className="home-tabs" aria-label="Index direction">
-          {(["forward", "reverse"] as Direction[]).map((d) => (
-            <Link
-              key={d}
-              href={d === "forward" ? "/" : "/cites"}
-              className={"home-tab" + (d === direction ? " active" : "")}
-              aria-current={d === direction ? "page" : undefined}
-            >
-              {COPY[d].tab}
-            </Link>
-          ))}
-        </nav>
+        <HomeTabs active={direction} />
         <div className="home-stats">
           {sources.filter((e) => e.id !== "unplaced").length.toLocaleString()} {noun} · {WORDING[direction].homeTimes(totalCitations)} ·{" "}
           {WORDING[direction].units(totalPassages)}
@@ -107,6 +119,13 @@ export function WorkOverview({ direction, work }: { direction: Direction; work: 
             <div className="page-cross">
               <Link href={`${DIRECTIONS[otherDir].basePath}/${work}/`}>
                 {WORDING[otherDir].times(otherMeta.totalCitations)} →
+              </Link>
+            </div>
+          )}
+          {work !== "unplaced" && (
+            <div className="page-cross">
+              <Link href={`/matrix/?${direction === "forward" ? "columns" : "rows"}=parts:1:${work}`}>
+                {direction === "forward" ? "Who cites which part, as a matrix" : "Which part cites what, as a matrix"} →
               </Link>
             </div>
           )}
