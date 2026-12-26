@@ -80,7 +80,7 @@ cd ~/Projects/lombardpress/lbp-components/dist && npm link
 cd ~/Projects/scta/scta-index-scholasticus && npm link lbp-components
 ```
 
-Its runtime dependencies (react-bootstrap, swr, ngram-diff, react-tooltip, …)
+Its runtime dependencies (swr, ngram-diff, react-tooltip, …)
 resolve through the symlink from that repo's own `node_modules`, so the
 `~/Projects/lombardpress/lbp-components` checkout must be present with its
 dependencies installed (same arrangement as the `reader` app).
